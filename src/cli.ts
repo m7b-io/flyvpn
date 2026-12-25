@@ -50,25 +50,28 @@ type ExitNode = {
   ips: string[]
 }
 
-const command = Bun.argv[2] ?? 'up'
+const [command = 'up', ...options] = Bun.argv.slice(2)
+const helpFlags = ['--help', '-h']
 
 try {
-  switch (command) {
-    case 'up':
-      await up({ newMachine: Bun.argv.slice(3).includes('--new') })
-      break
-    case 'down':
-      await down()
-      break
-    case 'help':
-    case '--help':
-    case '-h':
-      console.log(
-        'flyvpn\n\nCommands:\n  up         Create or reuse a Fly exit node and use it locally\n  up --new   Create a new exit node and keep existing ones\n  down       Destroy a flyvpn Fly app; choose when multiple exist'
-      )
-      break
-    default:
-      throw new Error(`Unknown command: ${command}`)
+  if (
+    (options.length === 0 && (command === 'help' || helpFlags.includes(command))) ||
+    (options.length === 1 &&
+      (command === 'up' || command === 'down') &&
+      helpFlags.includes(options[0]))
+  ) {
+    console.log(
+      'flyvpn\n\nCommands:\n  up         Create or reuse a Fly exit node and use it locally\n  up --new   Create a new exit node and keep existing ones\n  down       Destroy a flyvpn Fly app; choose when multiple exist'
+    )
+  } else if (
+    command === 'up' &&
+    (options.length === 0 || (options.length === 1 && options[0] === '--new'))
+  ) {
+    await up({ newMachine: options.length === 1 })
+  } else if (command === 'down' && options.length === 0) {
+    await down()
+  } else {
+    throw new Error('Invalid command or arguments. Run bun src/cli.ts --help for usage.')
   }
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error))
@@ -77,6 +80,10 @@ try {
 
 function requireCommand(name: string) {
   if (!Bun.which(name)) throw new Error(`Missing required command: ${name}`)
+}
+
+function menuIndex(answer: string) {
+  return /^\d+$/.test(answer) ? Number(answer) : NaN
 }
 
 async function up({ newMachine }: { newMachine: boolean }) {
@@ -115,7 +122,7 @@ async function up({ newMachine }: { newMachine: boolean }) {
   try {
     while (!region) {
       const answer = (await rl.question('Select a region by number: ')).trim()
-      const index = Number.parseInt(answer, 10)
+      const index = menuIndex(answer)
 
       if (Number.isInteger(index) && index >= 1 && index <= regions.length) {
         region = regions[index - 1]
@@ -313,7 +320,7 @@ async function down() {
     try {
       while (true) {
         const answer = (await rl.question('Select an app to delete by number: ')).trim()
-        const index = Number(answer)
+        const index = menuIndex(answer)
         if (Number.isInteger(index) && index >= 1 && index <= appNames.length) {
           appName = appNames[index - 1]
           break
