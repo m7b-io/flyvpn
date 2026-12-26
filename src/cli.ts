@@ -35,12 +35,9 @@ const REGION_VM_BUDGETS: Record<string, { memoryMb: 256 | 512; monthlyComputeUsd
   yyz: { memoryMb: 512, monthlyComputeUsd: 4.12 },
 }
 
-type FlyRegion = {
+type Region = {
   code: string
   name: string
-}
-
-type Region = FlyRegion & {
   vm: (typeof REGION_VM_BUDGETS)[string]
 }
 
@@ -89,23 +86,22 @@ function menuIndex(answer: string) {
 async function up({ newMachine }: { newMachine: boolean }) {
   ;['fly', 'tailscale'].forEach(requireCommand)
 
-  const flyRegions = parseResponseList<{
+  const regions = parseResponseList<{
     code?: string
     Code?: string
     name?: string
     Name?: string
   }>(run(['fly', 'platform', 'regions', '--json']).stdout, 'regions')
-    .flatMap((row): FlyRegion[] => {
+    .flatMap((row): Region[] => {
       const code = row.code ?? row.Code
       const name = row.name ?? row.Name
-      return code && name ? [{ code, name }] : []
+      if (!code || !name) return []
+
+      const vm = REGION_VM_BUDGETS[code]
+      return vm && vm.monthlyComputeUsd < MAX_MONTHLY_COMPUTE_USD ? [{ code, name, vm }] : []
     })
     .sort((a, b) => a.name.localeCompare(b.name))
 
-  const regions = flyRegions.flatMap((region): Region[] => {
-    const vm = REGION_VM_BUDGETS[region.code]
-    return vm && vm.monthlyComputeUsd < MAX_MONTHLY_COMPUTE_USD ? [{ ...region, vm }] : []
-  })
   if (regions.length === 0)
     throw new Error('Fly returned no regions with a reviewed price under $5.')
 
