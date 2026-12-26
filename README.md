@@ -30,7 +30,7 @@ https://github.com/user-attachments/assets/cb4662af-c52e-4d40-be69-a59b5cde4119
 Install and configure these tools:
 
 - [Bun](https://bun.sh/)
-- [flyctl](https://fly.io/docs/flyctl/install/), signed in to Fly.io
+- [flyctl](https://fly.io/docs/flyctl/install/), signed in with permission to run `fly machine exec` on your apps
 - [Tailscale](https://tailscale.com/download), connected to your tailnet
 
 You also need a Tailscale auth key.
@@ -92,7 +92,9 @@ bun run up --new
 
 This requires `TS_AUTHKEY` and selects the new exit node locally. Running `bun run up` without `--new` still removes the other apps.
 
-If the exit node does not appear within 60 seconds, approve it in the Tailscale admin console. Then run the command shown by `flyvpn`.
+`flyvpn` reads the Tailscale device ID from the app's running Fly Machine. It selects the local exit node with that ID by IP address.
+
+If verification times out after 60 seconds, check that the app has one running Machine and approve the exit node in the Tailscale admin console if needed. Run `bun run up` again to reuse the region if you want to keep only one app. To keep multiple apps, select the device in Tailscale after verifying its IP on the intended Machine.
 
 ## Stop the VPN
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { isIPv4, isIPv6 } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { stdin as input, stdout as output } from 'node:process'
@@ -41,12 +42,13 @@ type Region = {
   vm: (typeof REGION_VM_BUDGETS)[string]
 }
 
-type ExitNode = {
-  hostName: string
-  dnsName: string | null
-  ips: string[]
+type Peer = {
+  ID?: string
+  ExitNodeOption?: boolean
+  TailscaleIPs?: string[]
 }
 
+const { TS_AUTHKEY, ...childEnv } = Bun.env
 const [command = 'up', ...options] = Bun.argv.slice(2)
 const helpFlags = ['--help', '-h']
 
@@ -137,7 +139,7 @@ async function up({ newMachine }: { newMachine: boolean }) {
   const appNamesToDestroy = newMachine ? [] : appNames.filter((name) => name !== reusableAppName)
   const appName =
     reusableAppName ?? `${APP_PREFIX}${region.code}-${Math.random().toString(36).slice(2, 8)}`
-  const authKey = reusableAppName === null ? Bun.env.TS_AUTHKEY?.trim() : null
+  const authKey = reusableAppName === null ? TS_AUTHKEY?.trim() : null
 
   if (reusableAppName === null && !authKey) {
     throw new Error('Set TS_AUTHKEY before running `flyvpn up`.')
@@ -165,7 +167,7 @@ async function up({ newMachine }: { newMachine: boolean }) {
     await runInherited(['fly', 'scale', 'count', '1', '-a', appName, '-y'])
   }
 
-  if (reusableAppName === null) {
+  if (authKey) {
     const tempDir = mkdtempSync(join(tmpdir(), 'flyvpn-'))
     const configPath = join(tempDir, 'fly.toml')
     const startupCommand = [
@@ -210,15 +212,16 @@ primary_region = ${JSON.stringify(region.code)}
       console.log(`Creating ${appName} in ${region.code} (${region.name})...`)
 
       await runInherited(['fly', 'apps', 'create', appName])
-      await runInherited([
-        'fly',
-        'secrets',
-        'set',
-        `TS_AUTHKEY=${authKey}`,
-        '-a',
-        appName,
-        '--stage',
-      ])
+      const staged = Bun.spawnSync(
+        ['fly', 'secrets', 'set', 'TS_AUTHKEY=-', '-a', appName, '--stage'],
+        {
+          env: childEnv,
+          stdin: Buffer.from(authKey),
+          stdout: 'ignore',
+          stderr: 'ignore',
+        }
+      )
+      if (staged.exitCode !== 0) throw new Error(`Failed to stage TS_AUTHKEY (${staged.exitCode})`)
       await runInherited(
         ['fly', 'deploy', '--ha=false', '--config', configPath, '-a', appName],
         tempDir
@@ -228,56 +231,30 @@ primary_region = ${JSON.stringify(region.code)}
     }
   }
 
-  let exitNode: ExitNode | null = null
   const deadline = Date.now() + EXIT_NODE_WAIT_MS
-
-  while (!exitNode) {
-    const status = JSON.parse(run(['tailscale', 'status', '--json']).stdout) as {
-      Peer?: Record<
-        string,
-        {
-          DNSName?: string
-          HostName?: string
-          ExitNodeOption?: boolean
-          TailscaleIPs?: unknown
-        }
-      >
-    }
-
-    for (const peer of Object.values(status.Peer ?? {})) {
-      const dnsName = peer.DNSName?.replace(/\.$/, '') ?? null
-      const hostName = peer.HostName ?? null
-      const ips = Array.isArray(peer.TailscaleIPs)
-        ? peer.TailscaleIPs.filter((ip): ip is string => typeof ip === 'string')
-        : []
-
-      if (peer.ExitNodeOption !== true || hostName === null) continue
-      if (hostName !== appName && dnsName !== appName && !dnsName?.startsWith(`${appName}.`)) {
-        continue
+  let exitNodeTarget: string | undefined
+  while (!exitNodeTarget) {
+    const deviceID = getMachineDeviceID(appName)
+    if (deviceID) {
+      const status = JSON.parse(run(['tailscale', 'status', '--json']).stdout) as {
+        Peer?: Record<string, Peer>
       }
-
-      exitNode = { hostName, dnsName, ips }
-      break
+      const peer = Object.values(status.Peer ?? {}).find(
+        (node) => node.ID === deviceID && node.ExitNodeOption === true
+      )
+      const ips = peer?.TailscaleIPs ?? []
+      exitNodeTarget = ips.find(isIPv4) ?? ips.find(isIPv6)
     }
-
-    if (exitNode || Date.now() >= deadline) break
+    if (exitNodeTarget || Date.now() >= deadline) break
     await Bun.sleep(EXIT_NODE_POLL_MS)
   }
 
-  if (!exitNode) {
-    console.log('')
-    console.log(`${appName} did not show up as a selectable exit node within 60s.`)
-    console.log('Approve it in the Tailscale admin if needed, then run:')
-    console.log(`tailscale set --exit-node=${appName} --exit-node-allow-lan-access=true`)
-    return
+  if (!exitNodeTarget) {
+    throw new Error(
+      `Could not verify a selectable exit node for ${appName} within 60s. Check the Fly Machine and Tailscale approval.`
+    )
   }
 
-  const exitNodeTarget =
-    exitNode.ips.find((ip) => ip.includes('.')) ??
-    exitNode.ips[0] ??
-    exitNode.dnsName ??
-    exitNode.hostName
-  const exitNodeName = exitNode.dnsName ?? exitNode.hostName
   const result = run(
     ['tailscale', 'set', `--exit-node=${exitNodeTarget}`, '--exit-node-allow-lan-access=true'],
     true
@@ -287,11 +264,11 @@ primary_region = ${JSON.stringify(region.code)}
   console.log(`Fly app: ${appName}`)
 
   if (result.exitCode === 0) {
-    console.log(`Local Tailscale is now using ${exitNodeName} as the exit node.`)
+    console.log(`Local Tailscale is now using ${exitNodeTarget} as the exit node.`)
     return
   }
 
-  console.log(`Could not switch your local client to ${exitNodeName} automatically.`)
+  console.log(`Could not switch your local client to ${exitNodeTarget} automatically.`)
   if (result.stdout) console.log(result.stdout)
   if (result.stderr) console.log(result.stderr)
   console.log(
@@ -354,24 +331,55 @@ function getFlyvpnAppNames() {
     .sort()
 }
 
+function getMachines(appName: string) {
+  const machinesResult = run(['fly', 'machine', 'list', '-a', appName, '--json'], true)
+  return machinesResult.exitCode !== 0 || !machinesResult.stdout
+    ? []
+    : parseResponseList<{
+        id?: string
+        ID?: string
+        state?: string
+        State?: string
+      }>(machinesResult.stdout, 'machines')
+}
+
+function getMachineDeviceID(appName: string) {
+  const running = getMachines(appName).filter(
+    (machine) => (machine.state ?? machine.State) === 'started'
+  )
+  const id = running[0]?.id ?? running[0]?.ID
+  if (running.length !== 1 || !id) return
+
+  const result = run(
+    [
+      'fly',
+      'machine',
+      'exec',
+      '-a',
+      appName,
+      '--json',
+      id,
+      `/usr/local/bin/tailscale --socket=${TS_SOCKET} status --json --peers=false`,
+    ],
+    true
+  )
+  if (result.exitCode !== 0 || !result.stdout) return
+
+  const exec = JSON.parse(result.stdout) as { exit_code?: number; stdout?: string }
+  if (exec.exit_code || !exec.stdout) return
+
+  const status = JSON.parse(exec.stdout) as { Self?: { ID?: string } }
+  const deviceID = status.Self?.ID
+  if (typeof deviceID === 'string' && deviceID.trim()) return deviceID
+}
+
 async function destroyFlyvpnApps(appNames: string[]) {
   console.log(`Destroying ${appNames.length} app(s)...`)
 
   for (const appName of appNames) {
     console.log(`- ${appName}`)
 
-    const machinesResult = run(['fly', 'machine', 'list', '-a', appName, '--json'], true)
-    const machines =
-      machinesResult.exitCode !== 0 || !machinesResult.stdout
-        ? []
-        : parseResponseList<{
-            id?: string
-            ID?: string
-            state?: string
-            State?: string
-          }>(machinesResult.stdout, 'machines')
-
-    for (const machine of machines) {
+    for (const machine of getMachines(appName)) {
       const id = machine.id ?? machine.ID ?? null
       const state = machine.state ?? machine.State ?? null
       if (!id || !state) continue
@@ -416,6 +424,7 @@ function parseResponseList<T>(stdout: string, fallbackKey: string): T[] {
 
 function run(args: string[], allowFailure = false, cwd?: string) {
   const proc = Bun.spawnSync(args, {
+    env: childEnv,
     cwd,
     stdin: 'ignore',
     stdout: 'pipe',
@@ -438,6 +447,7 @@ function run(args: string[], allowFailure = false, cwd?: string) {
 
 async function runInherited(args: string[], cwd?: string) {
   const proc = Bun.spawn(args, {
+    env: childEnv,
     cwd,
     stdin: 'inherit',
     stdout: 'inherit',
